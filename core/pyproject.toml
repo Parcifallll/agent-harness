@@ -1,0 +1,29 @@
+[project]
+name = "agent-core"
+version = "0.1.0"
+description = "Ядро персонального ИИ-ассистента"
+requires-python = ">=3.11"
+dependencies = [
+    "aio-pika>=9.4",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["core"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

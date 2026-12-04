@@ -1,0 +1,14 @@
+# Шлюз LiteLLM: единственная точка вызова моделей для agent-core.
+# Меняем провайдера/модель здесь, код ядра не трогаем.
+
+model_list:
+  - model_name: main
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+litellm_settings:
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

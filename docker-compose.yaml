@@ -30,6 +30,81 @@ services:
       - backend
     restart: unless-stopped
 
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    command: ["--config", "/etc/litellm/config.yaml", "--port", "4000"]
+    volumes:
+      - ./core/litellm.config.yaml:/etc/litellm/config.yaml:ro
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+    networks:
+      - backend
+    restart: unless-stopped
+
+  sandbox-runner:
+    build: ./sandbox
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    environment:
+      SANDBOX_WORKSPACE: /workspace
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN}
+    volumes:
+      - agent_workspace:/workspace
+    networks:
+      - sandbox
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  agent-core:
+    build: ./core
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      litellm:
+        condition: service_started
+      sandbox-runner:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
+      LLM_BASE_URL: http://litellm:4000
+      LLM_API_KEY: ${LITELLM_MASTER_KEY}
+      LLM_MODEL: ${LLM_MODEL:-main}
+      AGENT_WORKSPACE: /workspace
+      SANDBOX_URL: http://sandbox-runner:8090
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN}
+    volumes:
+      - agent_workspace:/workspace
+    networks:
+      - backend
+      - sandbox
+    restart: unless-stopped
+
+volumes:
+  agent_workspace:
+
 networks:
   # контейнер с песочницей в эту сеть НЕ ПОМЕЩАЕМ!
   backend:
+  sandbox:
+    internal: true
