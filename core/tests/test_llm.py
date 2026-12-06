@@ -5,7 +5,15 @@ import httpx
 import pytest
 
 from core.embedding import Embedding
-from core.llm import Gateway, GatewayError, LLMResponse, ToolCall, Usage, _parse_response
+from core.llm import (
+    Gateway,
+    GatewayError,
+    LLMResponse,
+    RateLimitError,
+    ToolCall,
+    Usage,
+    _parse_response,
+)
 
 
 def test_parse_text_response_and_usage():
@@ -285,6 +293,32 @@ def test_gateway_cancels_stalled_request(operation, timeout, args, kwargs):
         try:
             with pytest.raises(GatewayError, match="request timed out"):
                 await asyncio.wait_for(getattr(gateway, operation)(*args, **kwargs), timeout=1.0)
+        finally:
+            await gateway.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("status_code", [429, 402])
+def test_gateway_raises_rate_limit_error_on_429_and_402(status_code):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, text="rate limited")
+
+    async def run():
+        gateway = Gateway(
+            "http://litellm:4000",
+            "k",
+            "main",
+            embedding_model="embed",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            with pytest.raises(RateLimitError, match=f"^llm gateway returned {status_code}$"):
+                await gateway.chat([{"role": "user", "content": "hi"}])
+            with pytest.raises(
+                RateLimitError, match=f"^llm embeddings endpoint returned {status_code}$"
+            ):
+                await gateway.embed("fact", input_type="search_document")
         finally:
             await gateway.aclose()
 

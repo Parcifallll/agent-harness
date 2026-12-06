@@ -8,9 +8,9 @@ import httpx
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind
 
+from .context import current_user_id
 from .embedding import Embedding
 from .history import ChatMessage
-from .context import current_user_id
 from .http_logging import outbound_http_hooks
 from .telemetry import traced
 
@@ -28,6 +28,10 @@ def chat_message_payload(message: ChatMessage) -> dict[str, str]:
 
 
 class GatewayError(RuntimeError):
+    pass
+
+
+class RateLimitError(GatewayError):
     pass
 
 
@@ -188,6 +192,8 @@ class Gateway:
             raise GatewayError("llm chat request timed out") from None
         except httpx.HTTPError as error:
             raise GatewayError(f"llm gateway is unreachable ({type(error).__name__})") from None
+        if response.status_code in (402, 429):
+            raise RateLimitError(f"llm gateway returned {response.status_code}")
         if response.status_code != 200:
             raise GatewayError(f"llm gateway returned {response.status_code}")
         try:
@@ -239,6 +245,8 @@ class Gateway:
             raise GatewayError("llm embeddings request timed out") from None
         except httpx.HTTPError:
             raise GatewayError("llm embeddings endpoint is unreachable") from None
+        if response.status_code in (402, 429):
+            raise RateLimitError(f"llm embeddings endpoint returned {response.status_code}")
         if response.status_code != 200:
             raise GatewayError(f"llm embeddings endpoint returned {response.status_code}")
         try:

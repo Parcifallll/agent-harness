@@ -4,12 +4,12 @@ from datetime import UTC, datetime
 
 import pytest
 
-from core.agent import HISTORY_SUMMARY_PROMPT, MAX_STEPS_MESSAGE, Agent
+from core.agent import HISTORY_SUMMARY_PROMPT, MAX_STEPS_MESSAGE, RATE_LIMIT_MESSAGE, Agent
 from core.embedding import Embedding
 from core.errors import RetryLater
 from core.fs import Workspace
 from core.history import ChatMessage, ChatSummary
-from core.llm import GatewayError, LLMResponse, ToolCall
+from core.llm import GatewayError, LLMResponse, RateLimitError, ToolCall
 from core.models import Task
 from core.store import Store
 from core.tools import Tool, ToolRegistry
@@ -510,3 +510,19 @@ def test_agent_sets_mcp_user_context_for_tool_calls(history):
     assert reply.text == "готово"
     assert observed == [123]
     assert _current_user_id.get() is None
+
+
+def test_agent_returns_rate_limit_error_reply_without_saving_turn(history):
+    class RateLimitedGateway(FakeGateway):
+        async def chat(self, messages, tools=None):
+            raise RateLimitError("llm gateway returned 429")
+
+    store = Store()
+    agent = Agent(RateLimitedGateway(), store, history)
+    reply = asyncio.run(agent.handle(make_task(text="привет")))
+
+    assert reply.type == "error"
+    assert reply.origin == "telegram"
+    assert reply.text == RATE_LIMIT_MESSAGE
+    assert asyncio.run(history.list_messages(123)) == []
+    assert store.acquire(123) is True
