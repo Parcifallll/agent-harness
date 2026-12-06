@@ -358,6 +358,37 @@ services:
       - backend
       - sandbox
     restart: unless-stopped
+  web-bridge:
+    build: ./web-bridge
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: ${RABBITMQ_USER}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      OTEL_SERVICE_NAME: web-bridge
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_LOGS_EXPORTER: otlp
+      OTEL_TRACES_EXPORTER: otlp
+      OTEL_METRICS_EXPORTER: none
+    networks:
+      - backend
+
+  web-frontend:
+      build: ./web-frontend
+      ports:
+        - "127.0.0.1:5173:5173"
+      depends_on:
+        - web-bridge
+      environment:
+        VITE_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-loki}
+      networks:
+        - backend
 
   web-bridge:
     build: ./web-bridge
