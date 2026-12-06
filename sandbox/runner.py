@@ -138,7 +138,7 @@ def execute_command(
     timeout: float = DEFAULT_TIMEOUT,
     workspace: Path | None = None,
     max_output_bytes: int = MAX_OUTPUT_BYTES,
-    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
+    max_workspace_bytes: int | None = None,
 ) -> dict:
     if not isinstance(command, str) or not command.strip():
         raise ValueError("command must be a non-empty string")
@@ -147,6 +147,7 @@ def execute_command(
         raise ValueError("cwd must be a string")
 
     root = (workspace or WORKSPACE_DIR).resolve()
+    workspace_limit = MAX_WORKSPACE_BYTES if max_workspace_bytes is None else max_workspace_bytes
     target_cwd = root if not cwd or not cwd.strip() else (root / cwd).resolve()
     if not target_cwd.is_relative_to(root):
         raise ValueError(f"cwd escapes workspace: {cwd}")
@@ -186,7 +187,7 @@ def execute_command(
     def _watch_quota() -> None:
         while not stop_monitor.wait(0.05):
             used = _workspace_size_bytes(root)
-            if used > max_workspace_bytes and used > initial_bytes:
+            if used > workspace_limit and used > initial_bytes:
                 quota_exceeded[0] = True
                 _kill_process_group(proc.pid)
                 return
@@ -212,13 +213,13 @@ def execute_command(
 
     if not quota_exceeded[0]:
         final_bytes = _workspace_size_bytes(root)
-        if final_bytes > max_workspace_bytes and final_bytes > initial_bytes:
+        if final_bytes > workspace_limit and final_bytes > initial_bytes:
             quota_exceeded[0] = True
 
     stderr = stderr_box[0] if stderr_box else ""
     if quota_exceeded[0]:
         exit_code = -1
-        note = f"workspace quota exceeded (limit {max_workspace_bytes} bytes)"
+        note = f"workspace quota exceeded (limit {workspace_limit} bytes)"
         stderr = f"{stderr}\n{note}" if stderr else note
 
     return {

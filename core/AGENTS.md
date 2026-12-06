@@ -27,7 +27,7 @@
 - **Безопасность**: не логировать текст пользовательских сообщений и секреты; контейнер `agent-core` запускается с `init: true`, `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, cgroups-лимитами и `ulimits`; файловые операции не выходят за `AGENT_WORKSPACE` и ограничены по размеру файла и общей квоте workspace; `user_id` в `memory_*` и MCP-вызовах подставляется ядром и вырезается из схемы модели; ответы внешних MCP-тулов помечаются как недоверенные данные; shell по умолчанию выключен без `SANDBOX_URL` или явного `SANDBOX_MODE=local`.
 
 ## Переменные окружения
-- `RABBITMQ_URL`, `DATABASE_URL`, `REDIS_URL`
+- `RABBITMQ_URL`, `RABBITMQ_PREFETCH` (`8`), `DATABASE_URL`, `REDIS_URL`
 - `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (`main`), `LLM_EMBEDDING_MODEL` (`embeddings`)
 - `AGENT_WORKSPACE` (`/workspace`), `AGENT_MAX_WORKSPACE_BYTES` (`268435456`), `AGENT_MAX_CONTEXT_TOKENS` (`16000`), `AGENT_COMPACT_KEEP_RECENT` (`6`), `AGENT_SKILLS_DIR`, `AGENT_MAX_STEPS` (`12`), `AGENT_SYSTEM_PROMPT`, `AGENT_MCP_SERVERS` (JSON-массив)
 - `SANDBOX_URL` (`http://sandbox-runner:8090`), `SANDBOX_TOKEN`, `SANDBOX_MODE` (`local` только для dev)
@@ -42,4 +42,8 @@
 cd core
 .venv/bin/python -m pytest -v
 .venv/bin/python -m ruff check . ../sandbox
+```
+Для прогона live-интеграционных тестов против поднятых контейнеров Postgres/Redis/RabbitMQ:
+```bash
+TEST_DATABASE_URL=... TEST_REDIS_URL=... TEST_RABBITMQ_URL=... .venv/bin/python -m pytest -m integration -v
 ```

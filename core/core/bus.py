@@ -23,18 +23,28 @@ TaskHandler = Callable[[Task], Awaitable[Reply | None]]
 DeadHandler = Callable[[Task], Awaitable[Reply]]
 
 
+DEFAULT_PREFETCH = 8
+
+
 class Bus:
-    def __init__(self, url: str, max_attempts: int = 3, retry_delay: float = 1.0):
+    def __init__(
+        self,
+        url: str,
+        max_attempts: int = 3,
+        retry_delay: float = 1.0,
+        prefetch_count: int = DEFAULT_PREFETCH,
+    ):
         self._url = url
         self._max_attempts = max_attempts
         self._retry_delay = retry_delay
+        self._prefetch_count = max(1, prefetch_count)
         self._connection: aio_pika.abc.AbstractConnection | None = None
         self._channel: aio_pika.abc.AbstractChannel | None = None
 
     async def connect(self) -> None:
         self._connection = await aio_pika.connect_robust(self._url)
         self._channel = await self._connection.channel()
-        await self._channel.set_qos(prefetch_count=1)
+        await self._channel.set_qos(prefetch_count=self._prefetch_count)
         await self._declare_topology()
 
     async def close(self) -> None:

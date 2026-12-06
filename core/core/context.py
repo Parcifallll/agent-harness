@@ -199,13 +199,18 @@ class ContextManager:
         )
         ctx = UserContext(summary=summary, messages=tuple(messages))
 
-        needs_compaction = len(messages) > self._keep_recent and (
-            self.context_tokens(ctx) > self._max_context_tokens
+        tokens_now = self.context_tokens(ctx)
+        over_limit = (
+            tokens_now > self._max_context_tokens
             or observed_prompt_tokens > self._max_context_tokens
         )
-        if needs_compaction:
-            older = messages[: -self._keep_recent]
-            recent = messages[-self._keep_recent :]
+        keep_count = self._keep_recent
+        if over_limit and len(messages) <= keep_count and tokens_now > self._max_context_tokens * 2:
+            keep_count = 2
+
+        if over_limit and len(messages) > keep_count:
+            older = messages[:-keep_count]
+            recent = messages[-keep_count:]
             new_text = await self._summarize(
                 summary.summary if summary is not None else "",
                 older,

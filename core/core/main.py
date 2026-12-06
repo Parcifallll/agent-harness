@@ -118,7 +118,10 @@ async def run() -> None:
         mcp=mcp,
         max_steps=int(env("AGENT_MAX_STEPS", str(DEFAULT_MAX_STEPS))),
     )
-    bus = Bus(env("RABBITMQ_URL", "amqp://agent:agent@rabbitmq:5672/%2F"))
+    bus = Bus(
+        env("RABBITMQ_URL", "amqp://agent:agent@rabbitmq:5672/%2F"),
+        prefetch_count=int(env("RABBITMQ_PREFETCH", "8")),
+    )
     await bus.connect()
 
     async def on_task(task: Task) -> Reply | None:

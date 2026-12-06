@@ -41,6 +41,7 @@ LLM-шлюз в цикле с нативным tool calling и публикуе�
 | Переменная | По умолчанию | Что задаёт |
 |---|---|---|
 | `RABBITMQ_URL` | `amqp://agent:agent@rabbitmq:5672/%2F` | адрес RabbitMQ |
+| `RABBITMQ_PREFETCH` | `8` | число параллельно обрабатываемых задач (для разных пользователей) |
 | `DATABASE_URL` | — | DSN Postgres (`pgvector`); без него используется in-memory |
 | `REDIS_URL` | — | адрес Redis для кэша `ctx:user:{id}` |
 | `LLM_BASE_URL` | `http://litellm:4000` | адрес LLM-шлюза |
@@ -80,9 +81,11 @@ docker compose up --build
 ```bash
 cd core
 uv venv .venv && uv pip install -e ".[dev]"
-.venv/bin/python -m pytest
-.venv/bin/python -m ruff check .
+.venv/bin/python -m pytest -v
+.venv/bin/python -m ruff check . ../sandbox
 ```
+
+Сквозные HTTP E2E-тесты (`tests/test_integration.py`: реальные локальные HTTP-серверы LiteLLM, `sandbox/runner.py`, MCP Streamable HTTP и OTel) запускаются автоматически. Live-тесты против реальных Postgres (`pgvector`), Redis и RabbitMQ помечены `@pytest.mark.integration` и включаются через `TEST_DATABASE_URL`, `TEST_REDIS_URL`, `TEST_RABBITMQ_URL`.
 
 ## Память, MCP и наблюдаемость
 
