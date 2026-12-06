@@ -4,9 +4,11 @@ import logging
 from collections.abc import Awaitable, Callable
 
 import aio_pika
+from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from .errors import RetryLater
 from .models import Reply, Task
+from .telemetry import current_traceparent, extract_context, tracer
 from .trace import child_traceparent
 
 log = logging.getLogger("bus")
@@ -14,7 +16,10 @@ log = logging.getLogger("bus")
 TASKS_QUEUE = "agent.tasks"
 TASKS_DLQ = "agent.tasks.dlq"
 REPLIES_EXCHANGE = "replies"
-REPLIES_QUEUES = ("replies.telegram", "replies.web")
+REPLIES_QUEUES = {
+    "replies.telegram": None,
+    "replies.web": {"x-message-ttl": 60000},
+}
 
 ATTEMPTS_HEADER = "x-attempts"
 STARTUP_TIMEOUT = 10.0
@@ -58,8 +63,8 @@ class Bus:
         exchange = await channel.declare_exchange(
             REPLIES_EXCHANGE, aio_pika.ExchangeType.FANOUT, durable=True
         )
-        for name in REPLIES_QUEUES:
-            queue = await channel.declare_queue(name, durable=True)
+        for name, arguments in REPLIES_QUEUES.items():
+            queue = await channel.declare_queue(name, durable=True, arguments=arguments)
             await queue.bind(exchange, routing_key="")
 
     async def consume_tasks(self, handler: TaskHandler, dead_handler: DeadHandler) -> None:
@@ -77,42 +82,66 @@ class Bus:
             await message.ack()
             return
 
-        traceparent = child_traceparent((message.headers or {}).get("traceparent"))
-        try:
-            async with asyncio.timeout(TASK_ATTEMPT_TIMEOUT):
-                reply = await handler(task)
-            if reply is not None:
-                if task.source == "telegram":
-                    await self.publish_reply(Reply.user_message(task), traceparent)
-                await self.publish_reply(reply, traceparent)
-        except RetryLater as error:
-            log.warning("task %s postponed: %s", task.task_id, error)
-            await asyncio.sleep(self._retry_delay)
-            await self._republish(message)
-            return
-        except Exception:
-            attempts = int((message.headers or {}).get(ATTEMPTS_HEADER, 1))
-            if attempts < self._max_attempts:
-                log.exception(
-                    "task %s failed, attempt %d/%d", task.task_id, attempts, self._max_attempts
-                )
-                await self._republish(message, attempts + 1)
-            else:
-                log.exception("task %s failed %d times, dead-lettering", task.task_id, attempts)
-                await message.nack(requeue=False)
-            return
+        incoming = (message.headers or {}).get("traceparent")
+        with tracer.start_as_current_span(
+            "task.process",
+            context=extract_context(incoming),
+            kind=SpanKind.CONSUMER,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": TASKS_QUEUE,
+                "task_id": task.task_id,
+                "telegram.user_id": task.user_id,
+                "task.source": task.source,
+                "task.attempt": int((message.headers or {}).get(ATTEMPTS_HEADER, 1)),
+            },
+        ) as span:
+            traceparent = current_traceparent() or child_traceparent(incoming)
+            try:
+                async with asyncio.timeout(TASK_ATTEMPT_TIMEOUT):
+                    reply = await handler(task)
+                if reply is not None:
+                    if task.source == "telegram":
+                        await self.publish_reply(Reply.user_message(task), traceparent)
+                    await self.publish_reply(reply, traceparent)
+                    span.set_attribute("reply.type", reply.type)
+            except RetryLater as error:
+                span.set_attribute("task.postponed", True)
+                log.warning("task %s postponed: %s", task.task_id, error)
+                await asyncio.sleep(self._retry_delay)
+                await self._republish(message)
+                return
+            except Exception as error:
+                span.set_status(Status(StatusCode.ERROR, type(error).__name__))
+                attempts = int((message.headers or {}).get(ATTEMPTS_HEADER, 1))
+                if attempts < self._max_attempts:
+                    log.exception(
+                        "task %s failed, attempt %d/%d", task.task_id, attempts, self._max_attempts
+                    )
+                    await self._republish(message, attempts + 1)
+                else:
+                    log.exception("task %s failed %d times, dead-lettering", task.task_id, attempts)
+                    await message.nack(requeue=False)
+                return
 
-        await message.ack()
-        log.info("task %s done", task.task_id)
+            await message.ack()
+            log.info("task %s done", task.task_id)
 
     async def _on_dead_letter(
         self, dead_handler: DeadHandler, message: aio_pika.IncomingMessage
     ) -> None:
         try:
             task = Task.from_json(message.body)
-            reply = await dead_handler(task)
-            traceparent = child_traceparent((message.headers or {}).get("traceparent"))
-            await self.publish_reply(reply, traceparent)
+            incoming = (message.headers or {}).get("traceparent")
+            with tracer.start_as_current_span(
+                "task.dead_letter",
+                context=extract_context(incoming),
+                kind=SpanKind.CONSUMER,
+                attributes={"task_id": task.task_id, "telegram.user_id": task.user_id},
+            ):
+                reply = await dead_handler(task)
+                traceparent = current_traceparent() or child_traceparent(incoming)
+                await self.publish_reply(reply, traceparent)
         except TimeoutError:
             log.warning("timed out handling dead-lettered task, requeueing it")
             await asyncio.sleep(self._retry_delay)

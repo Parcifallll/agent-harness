@@ -1,7 +1,7 @@
 import TelegramLogin from "./TelegramLogin.jsx";
 import { useEffect, useRef, useState } from "react";
 
-const BOT_USERNAME = import.meta.env.VITE_BOT_USERNAME || "loki";
+const BOT_USERNAME = import.meta.env.VITE_BOT_USERNAME;
 
 export default function App() {
     const [user, setUser] = useState(null);

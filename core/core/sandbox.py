@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import Protocol
 
 import httpx
+from opentelemetry.trace import SpanKind
 
+from .telemetry import current_traceparent, traced
 from .tools import Tool, ToolError, ToolRegistry
 
 DEFAULT_SHELL_TIMEOUT = 15.0
@@ -224,6 +226,11 @@ class LocalShell:
         return None
 
 
+def _trace_headers() -> dict[str, str]:
+    traceparent = current_traceparent()
+    return {"traceparent": traceparent} if traceparent else {}
+
+
 class SandboxClient:
     def __init__(
         self,
@@ -240,6 +247,7 @@ class SandboxClient:
             transport=transport,
         )
 
+    @traced("sandbox.exec", SpanKind.CLIENT)
     async def run(
         self, command: str, cwd: str = ".", timeout: float = DEFAULT_SHELL_TIMEOUT
     ) -> ExecResult:
@@ -255,6 +263,7 @@ class SandboxClient:
             response = await self._client.post(
                 "/exec",
                 json={"command": command, "cwd": cwd, "timeout": clamped_timeout},
+                headers=_trace_headers(),
                 timeout=clamped_timeout + 5.0,
             )
         except httpx.HTTPError as error:

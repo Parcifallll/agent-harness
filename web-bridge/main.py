@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 import uuid
@@ -11,7 +12,10 @@ from typing import Dict, Set
 import aio_pika
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from opentelemetry.trace import SpanKind, Status, StatusCode
 from pydantic import BaseModel, Field
+
+from telemetry import current_traceparent, extract_context, setup_telemetry, shutdown_telemetry, tracer
 
 RABBITMQ_HOST = os.getenv("RABBITMQ_HOST", "rabbitmq")
 RABBITMQ_PORT = int(os.getenv("RABBITMQ_PORT", "5672"))
@@ -23,6 +27,8 @@ TASKS_QUEUE = "agent.tasks"
 DLQ_QUEUE = "agent.tasks.dlq"
 REPLIES_EXCHANGE = "replies"
 REPLIES_WEB_QUEUE = "replies.web"
+
+log = logging.getLogger("web-bridge")
 
 app = FastAPI(title="web-bridge")
 app.add_middleware(
@@ -90,7 +96,6 @@ def verify_telegram_auth(data: TelegramAuthPayload) -> bool:
 
 
 def new_traceparent() -> str:
-    # W3C traceparent заглушка; позже заменить на контекст реального OTel спана
     trace_id = uuid.uuid4().hex
     span_id = uuid.uuid4().hex[:16]
     return f"00-{trace_id}-{span_id}-01"
@@ -111,18 +116,34 @@ async def consume_replies() -> None:
     async with queue.iterator() as messages:
         async for message in messages:
             async with message.process():
-                try:
-                    body = json.loads(message.body.decode("utf-8"))
-                    user_id = int(body["user_id"])
-                    # Веб показывает всё: answer, user_message, reminder, error
-                    await manager.send_to_user(user_id, body)
-                except Exception:
-                    continue
+                with tracer.start_as_current_span(
+                    "reply.forward",
+                    context=extract_context((message.headers or {}).get("traceparent")),
+                    kind=SpanKind.CONSUMER,
+                    attributes={
+                        "messaging.system": "rabbitmq",
+                        "messaging.destination.name": REPLIES_WEB_QUEUE,
+                    },
+                ) as span:
+                    try:
+                        body = json.loads(message.body.decode("utf-8"))
+                        user_id = int(body["user_id"])
+                        span.set_attribute("telegram.user_id", user_id)
+                        span.set_attribute("reply.type", str(body.get("type")))
+                        span.set_attribute("reply.origin", str(body.get("origin")))
+                        span.set_attribute("websocket.connections", len(manager.active.get(user_id, ())))
+                        await manager.send_to_user(user_id, body)
+                        log.info("Reply forwarded")
+                    except Exception as error:
+                        span.set_status(Status(StatusCode.ERROR, type(error).__name__))
+                        log.warning("Cannot forward reply (%s)", type(error).__name__)
+                        continue
 
 
 @app.on_event("startup")
 async def on_startup() -> None:
     global rabbit_conn, rabbit_channel
+    setup_telemetry("web-bridge", os.getenv("LOG_LEVEL", "INFO").upper())
     rabbit_conn = await aio_pika.connect_robust(
         host=RABBITMQ_HOST,
         port=RABBITMQ_PORT,
@@ -147,12 +168,15 @@ async def on_startup() -> None:
 async def on_shutdown() -> None:
     if rabbit_conn:
         await rabbit_conn.close()
+    shutdown_telemetry()
 
 
 @app.post("/api/auth/telegram")
 async def auth_telegram(payload: TelegramAuthPayload) -> dict:
     if not verify_telegram_auth(payload):
+        log.warning("Telegram auth rejected")
         raise HTTPException(status_code=401, detail="Invalid Telegram auth signature")
+    log.info("Telegram auth accepted")
     return {
         "user_id": payload.id,
         "username": payload.username,
@@ -172,14 +196,26 @@ async def send_task(req: SendTaskRequest) -> dict:
         "text": req.text,
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    msg = aio_pika.Message(
-        body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        message_id=task_id,
-        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-        content_type="application/json",
-        headers={"traceparent": new_traceparent()},
-    )
-    await rabbit_channel.default_exchange.publish(msg, routing_key=TASKS_QUEUE)
+    with tracer.start_as_current_span(
+        "web.task.publish",
+        kind=SpanKind.PRODUCER,
+        attributes={
+            "messaging.system": "rabbitmq",
+            "messaging.destination.name": TASKS_QUEUE,
+            "task_id": task_id,
+            "telegram.user_id": req.user_id,
+            "task.source": "web",
+        },
+    ):
+        msg = aio_pika.Message(
+            body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            message_id=task_id,
+            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+            content_type="application/json",
+            headers={"traceparent": current_traceparent() or new_traceparent()},
+        )
+        await rabbit_channel.default_exchange.publish(msg, routing_key=TASKS_QUEUE)
+        log.info("Task published")
     return {"status": "queued", "task_id": task_id}
 
 

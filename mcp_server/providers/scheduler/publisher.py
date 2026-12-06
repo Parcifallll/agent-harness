@@ -6,6 +6,9 @@ from datetime import UTC, datetime
 from typing import Protocol
 
 import aio_pika
+from opentelemetry.trace import SpanKind
+
+from telemetry import current_traceparent, tracer
 
 from .store import Reminder
 
@@ -74,16 +77,27 @@ class RabbitReminderPublisher:
         if self._exchange is None:
             raise RuntimeError("RabbitMQ publisher is not connected")
         reply_id, payload = build_reminder_payload(reminder, fired_at=fired_at)
-        message = aio_pika.Message(
-            body=payload.encode("utf-8"),
-            message_id=reply_id,
-            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-            content_type="application/json",
-            headers={"traceparent": new_traceparent()},
-        )
-        async with asyncio.timeout(PUBLISH_TIMEOUT):
-            try:
-                await self._exchange.publish(message, routing_key="")
-            except aio_pika.exceptions.AMQPError as exc:
-                raise RuntimeError(f"scheduler broker error ({type(exc).__name__})") from None
+        with tracer.start_as_current_span(
+            "reminder.publish",
+            kind=SpanKind.PRODUCER,
+            attributes={
+                "messaging.system": "rabbitmq",
+                "messaging.destination.name": REPLIES_EXCHANGE,
+                "reminder_id": reminder.reminder_id,
+                "telegram.user_id": reminder.user_id,
+                "reply_id": reply_id,
+            },
+        ):
+            message = aio_pika.Message(
+                body=payload.encode("utf-8"),
+                message_id=reply_id,
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                content_type="application/json",
+                headers={"traceparent": current_traceparent() or new_traceparent()},
+            )
+            async with asyncio.timeout(PUBLISH_TIMEOUT):
+                try:
+                    await self._exchange.publish(message, routing_key="")
+                except aio_pika.exceptions.AMQPError as exc:
+                    raise RuntimeError(f"scheduler broker error ({type(exc).__name__})") from None
         return reply_id

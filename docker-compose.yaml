@@ -11,7 +11,7 @@ services:
     networks:
       - backend
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -45,11 +45,21 @@ services:
         target: /etc/grafana/provisioning/dashboards/dashboards.yaml
       - source: grafana-dashboard-telegram-bot
         target: /etc/grafana/dashboards/telegram-bot.json
+      - source: grafana-dashboard-services
+        target: /etc/grafana/dashboards/services.json
+      - source: grafana-dashboard-llm-usage
+        target: /etc/grafana/dashboards/llm-usage.json
     volumes:
       - grafana-data:/var/lib/grafana
+    environment:
+      GRAFANA_POSTGRES_PASSWORD: ${GRAFANA_POSTGRES_PASSWORD:?GRAFANA_POSTGRES_PASSWORD is required}
     depends_on:
-      - loki
-      - jaeger
+      postgres:
+        condition: service_healthy
+      loki:
+        condition: service_started
+      jaeger:
+        condition: service_started
     networks:
       - backend
 
@@ -88,12 +98,15 @@ services:
 
   postgres:
     image: pgvector/pgvector:pg16-trixie
+    ports:
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
       LITELLM_POSTGRES_PASSWORD: ${LITELLM_POSTGRES_PASSWORD:?LITELLM_POSTGRES_PASSWORD is required}
       CORE_POSTGRES_PASSWORD: ${CORE_POSTGRES_PASSWORD:?CORE_POSTGRES_PASSWORD is required}
       MCP_POSTGRES_PASSWORD: ${MCP_POSTGRES_PASSWORD:?MCP_POSTGRES_PASSWORD is required}
+      GRAFANA_POSTGRES_PASSWORD: ${GRAFANA_POSTGRES_PASSWORD:?GRAFANA_POSTGRES_PASSWORD is required}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
@@ -137,6 +150,23 @@ services:
       start_period: 120s
       retries: 6
     restart: unless-stopped
+
+  litellm-budget-init:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      litellm:
+        condition: service_healthy
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        body='{"budget_id":"default-customer-budget","max_budget":1.0,"budget_duration":"30d"}'
+        curl -sf -X POST http://litellm:4000/budget/new -H "Authorization: Bearer $$LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "$$body" ||
+        curl -sf -X POST http://litellm:4000/budget/update -H "Authorization: Bearer $$LITELLM_MASTER_KEY" -H "Content-Type: application/json" -d "$$body"
+    networks:
+      - backend
+    restart: "no"
 
   sandbox-runner:
     build: ./sandbox
@@ -241,6 +271,8 @@ services:
         condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
     environment:
       ICS_URL: ${MCP_ICS_URL:-}
       ICS_TIMEZONE: ${MCP_ICS_TIMEZONE:-UTC}
@@ -248,6 +280,9 @@ services:
       RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
       SCHEDULER_TIMEZONE: ${MCP_SCHEDULER_TIMEZONE:-${MCP_ICS_TIMEZONE:-UTC}}
       SCHEDULER_POLL_INTERVAL: ${MCP_SCHEDULER_POLL_INTERVAL:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_SERVICE_NAME: mcp-server
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     networks:
       - backend
     healthcheck:
@@ -296,6 +331,10 @@ services:
         condition: service_healthy
       sandbox-runner:
         condition: service_healthy
+      litellm-budget-init:
+        condition: service_completed_successfully
+      otel-collector:
+        condition: service_started
     environment:
       RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
       CORE_DATABASE_URL: postgresql://agent_core:${CORE_POSTGRES_PASSWORD}@postgres:5432/agent_core
@@ -306,6 +345,8 @@ services:
       MCP_SERVER_URL: ${MCP_SERVER_URL-http://mcp-server:8080/mcp}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_SERVICE_NAME: agent-core
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       AGENT_INPUT_TOKEN_BUDGET: ${AGENT_INPUT_TOKEN_BUDGET:-24000}
       AGENT_WORKSPACE: /workspace
       AGENT_MAX_WORKSPACE_BYTES: "268435456"
@@ -316,6 +357,74 @@ services:
     networks:
       - backend
       - sandbox
+    restart: unless-stopped
+
+  web-bridge:
+    build: ./web-bridge
+    init: true
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      OTEL_SERVICE_NAME: web-bridge
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+
+      RABBITMQ_USER: ${RABBITMQ_USER}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN is required}
+    networks:
+      - backend
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/openapi.json', timeout=2).close()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  web-frontend:
+    build: ./web-frontend
+    init: true
+    depends_on:
+      web-bridge:
+        condition: service_healthy
+    environment:
+      VITE_BOT_USERNAME: ${VITE_BOT_USERNAME:?VITE_BOT_USERNAME is required}
+    command:
+      - sh
+      - -c
+      - |
+        cat > vite.config.js <<'EOF'
+        import { defineConfig } from 'vite'
+        import react from '@vitejs/plugin-react'
+
+        export default defineConfig({
+          plugins: [react()],
+          server: {
+            host: '0.0.0.0',
+            port: 5173,
+            proxy: {
+              '/api': 'http://web-bridge:8000',
+              '/ws': { target: 'ws://web-bridge:8000', ws: true }
+            }
+          }
+        })
+        EOF
+        npm run dev
+    ports:
+      - "127.0.0.1:5173:5173"
+    networks:
+      - backend
     restart: unless-stopped
 
 configs:
@@ -371,6 +480,18 @@ configs:
               filterByTraceID: false
               customQuery: true
               query: '{service_name=~".+"} | trace_id="$${__trace.traceId}"'
+        - name: LiteLLM DB
+          uid: litellm-db
+          type: grafana-postgresql-datasource
+          access: proxy
+          url: postgres:5432
+          user: grafana_reader
+          jsonData:
+            database: litellm
+            sslmode: disable
+            postgresVersion: 1600
+          secureJsonData:
+            password: $${GRAFANA_POSTGRES_PASSWORD}
 
   grafana-dashboards-provider:
     content: |
@@ -384,6 +505,12 @@ configs:
 
   grafana-dashboard-telegram-bot:
     file: ./infra/grafana/dashboards/telegram-bot.json
+
+  grafana-dashboard-services:
+    file: ./infra/grafana/dashboards/services.json
+
+  grafana-dashboard-llm-usage:
+    file: ./infra/grafana/dashboards/llm-usage.json
 
 networks:
   # контейнер с песочницей в эту сеть НЕ ПОМЕЩАЕМ!

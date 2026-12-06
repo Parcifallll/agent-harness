@@ -107,6 +107,8 @@ def test_declare_topology_matches_contract():
     }
     assert ch.exchanges[REPLIES_EXCHANGE].type == aio_pika.ExchangeType.FANOUT
     assert ch.exchanges[REPLIES_EXCHANGE].durable is True
+    assert ch.queues["replies.telegram"].arguments is None
+    assert ch.queues["replies.web"].arguments == {"x-message-ttl": 60000}
     assert ch.queues["replies.telegram"].bindings == [(REPLIES_EXCHANGE, "")]
     assert ch.queues["replies.web"].bindings == [(REPLIES_EXCHANGE, "")]
 

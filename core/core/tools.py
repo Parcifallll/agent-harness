@@ -4,6 +4,10 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from opentelemetry.trace import Status, StatusCode
+
+from .telemetry import tracer
+
 DEFAULT_MAX_OUTPUT_CHARS = 32_000
 log = logging.getLogger("tools")
 
@@ -59,6 +63,13 @@ class ToolRegistry:
         return bool(self._tools)
 
     async def execute(self, name: str, raw_arguments: str) -> str:
+        with tracer.start_as_current_span("tool.execute", attributes={"tool.name": name}) as span:
+            result = await self._execute(name, raw_arguments)
+            if result.startswith("error:"):
+                span.set_status(Status(StatusCode.ERROR, "tool error"))
+            return result
+
+    async def _execute(self, name: str, raw_arguments: str) -> str:
         tool = self._tools.get(name)
         if tool is None:
             return f"error: unknown tool '{name}'"
