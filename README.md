@@ -1,0 +1,11 @@
+- [RabbitMQ UI](http://localhost:15672)
+- [Jaeger UI](http://localhost:16686)
+- [Grafana](http://localhost:3000)
+- [Web Frontend](http://localhost:5173)
+- [PostgreSQL](http://localhost:5432)
+- [Web Bridge](http://localhost:8000) — порт не опубликован
+- [LiteLLM](http://localhost:4000) — доступен только внутри Docker-сети
+- [Loki](http://loki:3100) — доступен только внутри Docker-сети
+- [MCP Server](http://mcp-server:8080) — доступен только внутри Docker-сети
+- [Sandbox Runner](http://sandbox-runner:8090) — доступен только внутри Docker-сети
+- [OpenTelemetry Collector](http://otel-collector:4318) — доступен только внутри Docker-сети

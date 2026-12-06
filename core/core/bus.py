@@ -14,7 +14,10 @@ log = logging.getLogger("bus")
 TASKS_QUEUE = "agent.tasks"
 TASKS_DLQ = "agent.tasks.dlq"
 REPLIES_EXCHANGE = "replies"
-REPLIES_QUEUES = ("replies.telegram", "replies.web")
+REPLIES_QUEUES = {
+    "replies.telegram": None,
+    "replies.web": {"x-message-ttl": 60000},
+}
 
 ATTEMPTS_HEADER = "x-attempts"
 STARTUP_TIMEOUT = 10.0
@@ -58,8 +61,8 @@ class Bus:
         exchange = await channel.declare_exchange(
             REPLIES_EXCHANGE, aio_pika.ExchangeType.FANOUT, durable=True
         )
-        for name in REPLIES_QUEUES:
-            queue = await channel.declare_queue(name, durable=True)
+        for name, arguments in REPLIES_QUEUES.items():
+            queue = await channel.declare_queue(name, durable=True, arguments=arguments)
             await queue.bind(exchange, routing_key="")
 
     async def consume_tasks(self, handler: TaskHandler, dead_handler: DeadHandler) -> None:
@@ -106,7 +109,7 @@ class Bus:
         log.info("task %s done", task.task_id)
 
     async def _on_dead_letter(
-        self, dead_handler: DeadHandler, message: aio_pika.IncomingMessage
+            self, dead_handler: DeadHandler, message: aio_pika.IncomingMessage
     ) -> None:
         try:
             task = Task.from_json(message.body)
@@ -137,7 +140,7 @@ class Bus:
             )
 
     async def _republish(
-        self, message: aio_pika.IncomingMessage, attempts: int | None = None
+            self, message: aio_pika.IncomingMessage, attempts: int | None = None
     ) -> None:
         headers = dict(message.headers or {})
         if attempts is not None:

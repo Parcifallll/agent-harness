@@ -11,7 +11,7 @@ services:
     networks:
       - backend
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      test: [ "CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity" ]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -88,6 +88,8 @@ services:
 
   postgres:
     image: pgvector/pgvector:pg16-trixie
+    ports:
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
@@ -316,6 +318,68 @@ services:
     networks:
       - backend
       - sandbox
+    restart: unless-stopped
+
+  web-bridge:
+    build: ./web-bridge
+    init: true
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: ${RABBITMQ_USER}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN is required}
+    networks:
+      - backend
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/openapi.json', timeout=2).close()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  web-frontend:
+    build: ./web-frontend
+    init: true
+    depends_on:
+      web-bridge:
+        condition: service_healthy
+    environment:
+      VITE_BOT_USERNAME: ${VITE_BOT_USERNAME:?VITE_BOT_USERNAME is required}
+    command:
+      - sh
+      - -c
+      - |
+        cat > vite.config.js <<'EOF'
+        import { defineConfig } from 'vite'
+        import react from '@vitejs/plugin-react'
+
+        export default defineConfig({
+          plugins: [react()],
+          server: {
+            host: '0.0.0.0',
+            port: 5173,
+            proxy: {
+              '/api': 'http://web-bridge:8000',
+              '/ws': { target: 'ws://web-bridge:8000', ws: true }
+            }
+          }
+        })
+        EOF
+        npm run dev
+    ports:
+      - "127.0.0.1:5173:5173"
+    networks:
+      - backend
     restart: unless-stopped
 
 configs:
