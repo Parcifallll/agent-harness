@@ -4,7 +4,7 @@
 model_list:
   - model_name: main
     litellm_params:
-      model: openai/gpt-4o-mini
+      model: openrouter/nvidia/nemotron-3.5-lightning:free
       api_key: os.environ/OPENAI_API_KEY
   - model_name: embeddings
     litellm_params:
