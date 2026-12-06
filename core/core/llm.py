@@ -87,10 +87,12 @@ class Gateway:
         base_url: str,
         api_key: str,
         model: str,
+        embedding_model: str = "",
         timeout: float = 120.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         self._model = model
+        self._embedding_model = embedding_model
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             timeout=timeout,
@@ -113,6 +115,27 @@ class Gateway:
         except ValueError as error:
             raise GatewayError(f"llm gateway returned invalid json: {response.text[:200]}") from error
         return _parse_response(data)
+
+    async def embed(self, text: str) -> list[float] | None:
+        if not self._embedding_model or not text.strip():
+            return None
+        payload = {"model": self._embedding_model, "input": text}
+        try:
+            response = await self._client.post("/embeddings", json=payload)
+        except httpx.HTTPError as error:
+            raise GatewayError(f"llm gateway embeddings unreachable: {error}") from error
+        if response.status_code != 200:
+            raise GatewayError(
+                f"llm gateway embeddings returned {response.status_code}: {response.text[:200]}"
+            )
+        try:
+            data = response.json()
+            raw_vector = data["data"][0]["embedding"]
+            if not isinstance(raw_vector, list) or not raw_vector:
+                raise ValueError("empty embedding vector")
+            return [float(value) for value in raw_vector]
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            raise GatewayError(f"unexpected llm gateway embeddings response: {response.text[:200]}") from error
 
     async def aclose(self) -> None:
         await self._client.aclose()

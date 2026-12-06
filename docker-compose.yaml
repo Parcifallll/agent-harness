@@ -86,6 +86,51 @@ services:
       - backend
     restart: unless-stopped
 
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-agent}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    user: "999:999"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      [
+        "redis-server",
+        "--requirepass",
+        "${REDIS_PASSWORD:?REDIS_PASSWORD is required}",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+      ]
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=${REDIS_PASSWORD} redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
     command: ["--config", "/etc/litellm/config.yaml", "--port", "4000"]
@@ -170,19 +215,32 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
       litellm:
+        condition: service_started
+      otel-collector:
         condition: service_started
       sandbox-runner:
         condition: service_healthy
     environment:
       RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-agent}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       LLM_BASE_URL: http://litellm:4000
       LLM_API_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
       LLM_MODEL: ${LLM_MODEL:-main}
+      LLM_EMBEDDING_MODEL: ${LLM_EMBEDDING_MODEL:-embeddings}
       AGENT_WORKSPACE: /workspace
       AGENT_MAX_WORKSPACE_BYTES: "268435456"
+      AGENT_MAX_CONTEXT_TOKENS: ${AGENT_MAX_CONTEXT_TOKENS:-16000}
+      AGENT_MCP_SERVERS: ${AGENT_MCP_SERVERS:-[]}
       SANDBOX_URL: http://sandbox-runner:8090
       SANDBOX_TOKEN: ${SANDBOX_TOKEN:?SANDBOX_TOKEN is required}
+      OTEL_SERVICE_NAME: agent-core
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
     volumes:
       - agent_workspace:/workspace
     networks:
@@ -266,4 +324,5 @@ networks:
 volumes:
   grafana-data:
   loki-data:
+  postgres-data:
   agent_workspace:

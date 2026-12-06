@@ -7,9 +7,10 @@ import aio_pika
 
 from .errors import RetryLater
 from .models import Reply, Task
-from .trace import child_traceparent
+from .telemetry import current_traceparent, extract_trace_context, get_tracer
 
 log = logging.getLogger("bus")
+tracer = get_tracer("bus")
 
 TASKS_QUEUE = "agent.tasks"
 TASKS_DLQ = "agent.tasks.dlq"
@@ -72,45 +73,54 @@ class Bus:
             await message.ack()
             return
 
-        traceparent = child_traceparent((message.headers or {}).get("traceparent"))
-        try:
-            reply = await handler(task)
-            if reply is not None:
-                if task.source == "telegram":
-                    await self.publish_reply(Reply.user_message(task), traceparent)
-                await self.publish_reply(reply, traceparent)
-        except RetryLater as error:
-            log.warning("task %s postponed: %s", task.task_id, error)
-            await asyncio.sleep(self._retry_delay)
-            await self._republish(message)
-            return
-        except Exception:
-            attempts = int((message.headers or {}).get(ATTEMPTS_HEADER, 1))
-            if attempts < self._max_attempts:
-                log.exception(
-                    "task %s failed, attempt %d/%d", task.task_id, attempts, self._max_attempts
-                )
-                await self._republish(message, attempts + 1)
-            else:
-                log.exception("task %s failed %d times, dead-lettering", task.task_id, attempts)
-                await message.nack(requeue=False)
-            return
+        raw_parent = (message.headers or {}).get("traceparent")
+        parent_ctx = extract_trace_context(raw_parent)
+        with tracer.start_as_current_span("agent.task", context=parent_ctx) as span:
+            span.set_attribute("task.id", task.task_id)
+            span.set_attribute("task.source", task.source)
+            span.set_attribute("user.id", task.user_id)
+            traceparent = current_traceparent(raw_parent)
+            try:
+                reply = await handler(task)
+                if reply is not None:
+                    if task.source == "telegram":
+                        await self.publish_reply(Reply.user_message(task), traceparent)
+                    await self.publish_reply(reply, traceparent)
+            except RetryLater as error:
+                log.warning("task %s postponed: %s", task.task_id, error)
+                await asyncio.sleep(self._retry_delay)
+                await self._republish(message)
+                return
+            except Exception:
+                attempts = int((message.headers or {}).get(ATTEMPTS_HEADER, 1))
+                if attempts < self._max_attempts:
+                    log.exception(
+                        "task %s failed, attempt %d/%d", task.task_id, attempts, self._max_attempts
+                    )
+                    await self._republish(message, attempts + 1)
+                else:
+                    log.exception("task %s failed %d times, dead-lettering", task.task_id, attempts)
+                    await message.nack(requeue=False)
+                return
 
-        await message.ack()
-        log.info("task %s done", task.task_id)
+            await message.ack()
+            log.info("task %s done", task.task_id)
 
     async def _on_dead_letter(
         self, dead_handler: DeadHandler, message: aio_pika.IncomingMessage
     ) -> None:
-        try:
-            task = Task.from_json(message.body)
-            reply = await dead_handler(task)
-            traceparent = child_traceparent((message.headers or {}).get("traceparent"))
-            await self.publish_reply(reply, traceparent)
-        except Exception:
-            log.exception("failed to handle dead-lettered task, dropping it")
-        finally:
-            await message.ack()
+        raw_parent = (message.headers or {}).get("traceparent")
+        parent_ctx = extract_trace_context(raw_parent)
+        with tracer.start_as_current_span("agent.task.dlq", context=parent_ctx):
+            try:
+                task = Task.from_json(message.body)
+                reply = await dead_handler(task)
+                traceparent = current_traceparent(raw_parent)
+                await self.publish_reply(reply, traceparent)
+            except Exception:
+                log.exception("failed to handle dead-lettered task, dropping it")
+            finally:
+                await message.ack()
 
     async def publish_reply(self, reply: Reply, traceparent: str) -> None:
         exchange = await self._channel.get_exchange(REPLIES_EXCHANGE)

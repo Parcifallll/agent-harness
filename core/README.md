@@ -9,13 +9,14 @@ LLM-шлюз в цикле с нативным tool calling и публикуе�
 1. читаем сообщение из `agent.tasks`
 2. если `task_id` уже отработан — пропускаем (дедуп)
 3. берём лок на пользователя, занят — откладываем задачу обратно в очередь
-4. подтягиваем инструкции из корневого `AGENTS.md` и каталог скиллов `SKILL.md`
+4. загружаем краткосрочный контекст (`ctx:user:{id}` из Redis → при промахе из Postgres: саммари + последние сообщения), подтягиваем релевантные факты из долговременной векторной памяти (`pgvector`), инструкции из `AGENTS.md`, каталог скиллов `SKILL.md` и MCP-инструменты
 5. крутим цикл вызовов модели через шлюз LiteLLM (мимо шлюза вызовов нет):
    если модель запрашивает инструменты (`read_file`, `write_file`, `edit_file`,
-   `list_dir`, `read_skill`, `run_shell`, `system_info`), выполняем их и
-   возвращаем результат обратно в контекст
-6. для задач с `source=telegram` публикуем `type=user_message`, затем публикуем итоговый ответ `type=answer` в fanout exchange `replies` — бот и веб получают каждый свою копию (`replies.telegram`, `replies.web`)
-7. снимаем лок, подтверждаем сообщение (ack)
+   `list_dir`, `read_skill`, `run_shell`, `system_info`, `memory_save`,
+   `memory_search` и подключённые MCP-тулы), выполняем их и возвращаем результат обратно в контекст
+6. сохраняем реплики в Postgres, при превышении `AGENT_MAX_CONTEXT_TOKENS` запускаем компакцию в таблицу `context_summaries`, обновляем кэш `ctx:user:{id}` в Redis
+7. для задач с `source=telegram` публикуем `type=user_message`, затем публикуем итоговый ответ `type=answer` в fanout exchange `replies` — бот и веб получают каждый свою копию (`replies.telegram`, `replies.web`)
+8. фиксируем `task_id` в `processed_tasks`, снимаем лок, подтверждаем сообщение (ack)
 
 Если задача падает, ядро пробует её ещё два раза, после третьей неудачи
 сообщение уходит в `agent.tasks.dlq` (dead-letter), а пользователю летит
@@ -40,18 +41,27 @@ LLM-шлюз в цикле с нативным tool calling и публикуе�
 | Переменная | По умолчанию | Что задаёт |
 |---|---|---|
 | `RABBITMQ_URL` | `amqp://agent:agent@rabbitmq:5672/%2F` | адрес RabbitMQ |
+| `DATABASE_URL` | — | DSN Postgres (`pgvector`); без него используется in-memory |
+| `REDIS_URL` | — | адрес Redis для кэша `ctx:user:{id}` |
 | `LLM_BASE_URL` | `http://litellm:4000` | адрес LLM-шлюза |
 | `LLM_API_KEY` | — | ключ шлюза (master key LiteLLM) |
-| `LLM_MODEL` | `main` | имя модели из `litellm.config.yaml` |
+| `LLM_MODEL` | `main` | имя chat-модели из `litellm.config.yaml` |
+| `LLM_EMBEDDING_MODEL` | — | имя модели эмбеддингов в `litellm.config.yaml` (в compose `embeddings`) |
 | `AGENT_WORKSPACE` | `.` | корневой каталог для инструментов ФС |
 | `AGENT_MAX_WORKSPACE_BYTES` | `268435456` | квота объёма каталога workspace (байт) |
+| `AGENT_MAX_CONTEXT_TOKENS` | `16000` | порог компакции контекста в токенах |
+| `AGENT_COMPACT_KEEP_RECENT` | `6` | сколько последних сообщений оставлять несжатыми |
 | `AGENT_SKILLS_DIR` | — | дополнительные папки со скиллами (через `:`) |
 | `AGENT_MAX_STEPS` | `12` | лимит итераций цикла tool calling |
+| `AGENT_MCP_SERVERS` | `[]` | JSON-список MCP Streamable HTTP серверов (`name`, `url`, `token`) |
 | `SANDBOX_URL` | — | адрес `sandbox-runner` (в docker compose `http://sandbox-runner:8090`) |
 | `SANDBOX_TOKEN` | — | токен авторизации для `sandbox-runner` |
 | `SANDBOX_MODE` | — | `local` для локального запуска shell без контейнера (только для dev) |
+| `OTEL_SERVICE_NAME` | `agent-core` | имя сервиса в Jaeger/Loki |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | OTLP/HTTP endpoint `otel-collector` |
 | `AGENT_SYSTEM_PROMPT` | см. `core/agent.py` | системный промпт |
 | `LOG_LEVEL` | `INFO` | уровень логов |
+| `LOG_FORMAT` | `json` | формат логов (`json` с `trace_id`/`span_id` или `plain`) |
 
 ## Запуск
 
@@ -74,9 +84,8 @@ uv venv .venv && uv pip install -e ".[dev]"
 .venv/bin/python -m ruff check .
 ```
 
-## Что дальше
+## Память, MCP и наблюдаемость
 
-- M4: context window, compaction, Postgres + pgvector (история, долгая память, таблица дедупа с уникальным ключом по `task_id`), Redis только как кэш краткосрочного контекста `ctx:user:{id}`
-- M5: MCP-серверы и скиллы (напоминания, GitHub, поиск, календари), сквозной OTel-трейсинг
-
-Сейчас дедуп (ограниченный FIFO-кэш на `10_000` задач) и пер-юзерные блокировки живут в памяти процесса (см. `core/store.py`); в M4 дедуп переедет в Postgres, а блокировка по пользователю останется в памяти ядра (как зафиксировано в корневом `AGENT.md`).
+- **Память (Postgres + pgvector + Redis)**: история чата (`messages`), таблица дедупа (`processed_tasks`), таблица саммари компакции (`context_summaries`) и долговременная векторная память (`memory_entries`) живут в Postgres. Redis кэширует только краткосрочный контекст `ctx:user:{id}`.
+- **MCP-клиент**: подключает внешние Streamable HTTP серверы (Java MCP-модуль, GitHub, поиск) через `AGENT_MCP_SERVERS`; ядро вырезает `user_id` из схемы параметров модели и принудительно подставляет `task.user_id` в `arguments` и `_meta`.
+- **Наблюдаемость**: сквозные OpenTelemetry спаны (`agent.task`, `agent.llm.chat`, `agent.tool`, `agent.memory.persist`) экспортируются в `otel-collector` → Jaeger, а структурированные JSON-логи содержат `trace_id` и `span_id` без пользовательских текстов и секретов.
