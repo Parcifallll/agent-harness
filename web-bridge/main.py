@@ -11,12 +11,20 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Set
 
 import aio_pika
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from aio_pika import DeliveryMode, ExchangeType, Message
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from opentelemetry.trace import SpanKind, Status, StatusCode
+from opentelemetry import trace
+from opentelemetry._logs import set_logger_provider
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import BaseModel, Field
-
-from telemetry import current_traceparent, extract_context, setup_telemetry, shutdown_telemetry, tracer
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -43,8 +51,8 @@ propagator = TraceContextTextMapPropagator()
 
 
 def setup_otel() -> trace.Tracer:
-    # Настраиваем OTLP-экспорт спанов и логов в otel-collector без метрик
     resource = Resource.create({"service.name": OTEL_SERVICE_NAME})
+
     tracer_provider = TracerProvider(resource=resource)
     span_exporter = OTLPSpanExporter(endpoint=f"{OTEL_ENDPOINT}/v1/traces")
     tracer_provider.add_span_processor(BatchSpanProcessor(span_exporter))
@@ -58,8 +66,9 @@ def setup_otel() -> trace.Tracer:
     otel_handler = LoggingHandler(level=logging.INFO, logger_provider=logger_provider)
     logging.getLogger().addHandler(otel_handler)
     return trace.get_tracer(OTEL_SERVICE_NAME)
+
+
 tracer = setup_otel()
-log = logging.getLogger("web-bridge")
 
 app = FastAPI(title="web-bridge")
 app.add_middleware(
@@ -69,6 +78,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 class TelegramAuthPayload(BaseModel):
     id: int
@@ -142,7 +152,6 @@ class ConnectionManager:
 
 
 manager = ConnectionManager()
-app = FastAPI(title="web-bridge")
 
 
 def verify_telegram_hash(data: TelegramAuthPayload, bot_token: str) -> bool:
@@ -169,7 +178,6 @@ def verify_telegram_hash(data: TelegramAuthPayload, bot_token: str) -> bool:
 
 
 def build_traceparent(incoming_tp: str | None) -> str:
-    # Сохраняем родительский trace_id при наличии валидного W3C traceparent
     if incoming_tp and TRACEPARENT_RE.match(incoming_tp.strip()):
         trace_id = incoming_tp.strip().split("-")[1]
     else:
@@ -211,15 +219,13 @@ async def consume_replies(queue: aio_pika.abc.AbstractQueue) -> None:
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    global rabbit_conn, rabbit_channel
-    rabbit_conn = await aio_pika.connect_robust(
-        host=RABBITMQ_HOST,
-        port=RABBITMQ_PORT,
-        login=RABBITMQ_USER,
-        password=RABBITMQ_PASSWORD,
-    )
+    vhost_part = "%2F" if RABBITMQ_VHOST == "/" else RABBITMQ_VHOST.lstrip("/")
+    amqp_url = f"amqp://{RABBITMQ_USER}:{RABBITMQ_PASSWORD}@{RABBITMQ_HOST}:{RABBITMQ_PORT}/{vhost_part}"
+
     connection = await aio_pika.connect_robust(amqp_url)
     channel = await connection.channel()
+    await channel.set_qos(prefetch_count=32)
+
     await channel.declare_queue("agent.tasks.dlq", durable=True)
     tasks_queue = await channel.declare_queue(
         TASKS_QUEUE,
@@ -273,9 +279,9 @@ async def health() -> Dict[str, str]:
 @app.post("/api/auth/telegram")
 async def auth_telegram(payload: TelegramAuthPayload) -> Dict[str, Any]:
     if not verify_telegram_hash(payload, TELEGRAM_BOT_TOKEN):
-        log.warning("Telegram auth rejected")
+        logger.warning("Telegram auth rejected")
         raise HTTPException(status_code=401, detail="Invalid Telegram signature")
-    log.info("Telegram auth accepted")
+    logger.info("Telegram auth accepted")
     return {
         "user_id": payload.id,
         "id": payload.id,
@@ -302,7 +308,9 @@ async def create_task(payload: CreateTaskPayload, request: Request) -> Dict[str,
     with tracer.start_as_current_span("web.publish_task", context=parent_ctx) as span:
         carrier: Dict[str, str] = {}
         propagator.inject(carrier)
-        traceparent = build_traceparent(carrier.get("traceparent") or request.headers.get("traceparent"))
+        traceparent = build_traceparent(
+            carrier.get("traceparent") or request.headers.get("traceparent")
+        )
 
         span.set_attribute("task.id", task_id)
         span.set_attribute("user.id", payload.user_id)
