@@ -7,3 +7,29 @@ core/.venv/
 mcp_server/.venv/
 __pycache__/
 *.egg-info/
+
+# Dependencies & build artifacts
+node_modules/
+dist/
+build/
+.vite/
+.cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & local overrides
+.env
+.env.*
+!.env.example
+*.local
+
+# IDE
+.idea/
+.vscode/
