@@ -8,7 +8,10 @@ import resource
 import shutil
 import signal
 import subprocess
+import sys
 import threading
+import time
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -240,6 +243,26 @@ def runtime_info() -> dict:
     }
 
 
+def log_event(level: str, message: str, trace_id: str | None = None, **fields) -> None:
+    record = {
+        "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds"),
+        "level": level,
+        "service": "sandbox-runner",
+        "message": message,
+        **fields,
+    }
+    if trace_id:
+        record["trace_id"] = trace_id
+    print(json.dumps(record, ensure_ascii=False), file=sys.stdout, flush=True)
+
+
+def trace_id_from(traceparent: str | None) -> str | None:
+    parts = (traceparent or "").split("-")
+    if len(parts) == 4 and len(parts[1]) == 32:
+        return parts[1]
+    return None
+
+
 class SandboxHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
@@ -274,7 +297,9 @@ class SandboxHandler(BaseHTTPRequestHandler):
         if self.path != "/exec":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
+        trace_id = trace_id_from(self.headers.get("traceparent"))
         if not self._authorized():
+            log_event("WARNING", "Exec rejected: unauthorized", trace_id)
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
             return
 
@@ -298,9 +323,11 @@ class SandboxHandler(BaseHTTPRequestHandler):
             return
 
         if not _EXEC_SEMAPHORE.acquire(blocking=False):
+            log_event("WARNING", "Exec rejected: sandbox busy", trace_id)
             self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "sandbox busy"})
             return
 
+        started = time.monotonic()
         try:
             result = execute_command(
                 command=payload.get("command", ""),
@@ -308,14 +335,24 @@ class SandboxHandler(BaseHTTPRequestHandler):
                 timeout=payload.get("timeout", DEFAULT_TIMEOUT),
             )
         except (ValueError, TypeError) as error:
+            log_event("WARNING", "Exec rejected: bad request", trace_id)
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
             return
         except OSError as error:
+            log_event("ERROR", "Exec failed", trace_id, error=type(error).__name__)
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error)})
             return
         finally:
             _EXEC_SEMAPHORE.release()
 
+        log_event(
+            "INFO",
+            "Command executed",
+            trace_id,
+            exit_code=result.get("exit_code"),
+            timed_out=bool(result.get("timed_out", False)),
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
         self._send_json(HTTPStatus.OK, result)
 
 

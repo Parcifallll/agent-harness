@@ -13,6 +13,7 @@ from .models import Reply, Task
 from .postgres_store import PostgresConversationStore
 from .sandbox import LocalShell, SandboxClient, ShellExecutor
 from .store import Store
+from .telemetry import setup_telemetry, shutdown_telemetry
 from .tools import ToolError, ToolRegistry
 
 log = logging.getLogger("main")
@@ -69,10 +70,7 @@ async def _register_mcp_clients(tools: ToolRegistry, clients: dict[str, McpHttpC
 
 
 async def run() -> None:
-    logging.basicConfig(
-        level=env("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    setup_telemetry("agent-core", env("LOG_LEVEL", "INFO").upper())
 
     for logger_name in ("httpx", "httpcore"):
         logging.getLogger(logger_name).setLevel(logging.WARNING)
@@ -142,6 +140,7 @@ async def run() -> None:
                     await shell.aclose()
             finally:
                 await asyncio.gather(*(client.aclose() for client in mcp_clients.values()))
+                shutdown_telemetry()
 
     log.info("agent-core stopped")
 

@@ -10,6 +10,7 @@ from .memory import MEMORY_PROMPT, MemoryStore, register_memory_tools
 from .models import Reply, Task
 from .sandbox import ShellExecutor, register_shell_tools
 from .store import Store
+from .telemetry import tracer
 from .tools import ToolRegistry
 
 log = logging.getLogger("agent")
@@ -157,6 +158,20 @@ class Agent:
         return messages
 
     async def handle(self, task: Task) -> Reply:
+        with (
+            mcp_user_context(task.user_id),
+            tracer.start_as_current_span(
+                "agent.handle",
+                attributes={
+                    "task_id": task.task_id,
+                    "telegram.user_id": task.user_id,
+                    "task.source": task.source,
+                },
+            ),
+        ):
+            return await self._handle(task)
+
+    async def _handle(self, task: Task) -> Reply:
         if not self._store.acquire(task.user_id):
             raise RetryLater(f"task {task.task_id}: user {task.user_id} is busy")
         try:

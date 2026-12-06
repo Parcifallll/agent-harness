@@ -5,10 +5,14 @@ from dataclasses import dataclass
 from typing import Literal
 
 import httpx
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind
 
 from .embedding import Embedding
 from .history import ChatMessage
+from .context import current_user_id
 from .http_logging import outbound_http_hooks
+from .telemetry import traced
 
 log = logging.getLogger("llm")
 
@@ -144,18 +148,32 @@ class Gateway:
             event_hooks=outbound_http_hooks("litellm"),
         )
 
-    def _chat_payload(self, messages: list[dict], tools: list[dict] | None) -> dict:
+    def _chat_payload(
+        self, messages: list[dict], tools: list[dict] | None, *, with_user: bool = True
+    ) -> dict:
         payload: dict = {"model": self._chat_model, "messages": messages}
         if tools:
             payload["tools"] = tools
+        user_id = current_user_id.get() if with_user else None
+        if user_id is not None:
+            payload["user"] = str(user_id)
         return payload
 
     def _embed_payload(self, text: str, input_type: EmbeddingInputType) -> dict[str, str]:
         if not self._embedding_model:
             raise GatewayError("embedding model is not configured")
-        return {"model": self._embedding_model, "input": text, "input_type": input_type}
+        payload = {"model": self._embedding_model, "input": text, "input_type": input_type}
+        user_id = current_user_id.get()
+        if user_id is not None:
+            payload["user"] = str(user_id)
+        return payload
 
+    @traced("llm.chat", SpanKind.CLIENT)
     async def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
+        span = trace.get_current_span()
+        span.set_attribute("gen_ai.request.model", self._chat_model)
+        span.set_attribute("llm.messages", len(messages))
+        span.set_attribute("llm.tools", len(tools or ()))
         log.info(
             "chat model=%s messages=%d tool_results=%d tools=%d",
             self._chat_model, len(messages), sum(message.get("role") == "tool" for message in messages),
@@ -177,6 +195,13 @@ class Gateway:
         except ValueError:
             raise GatewayError("llm gateway returned invalid json") from None
         result = _parse_response(data)
+        span.set_attribute("llm.tool_calls", len(result.tool_calls))
+        if result.finish_reason:
+            span.set_attribute("gen_ai.response.finish_reasons", [result.finish_reason])
+        if result.usage is not None:
+            span.set_attribute("gen_ai.usage.input_tokens", result.usage.prompt_tokens)
+            span.set_attribute("gen_ai.usage.output_tokens", result.usage.completion_tokens)
+            span.set_attribute("llm.usage.total_tokens", result.usage.total_tokens)
         log.info(
             "chat response tool_calls=%d answer_chars=%d total_tokens=%s",
             len(result.tool_calls), len(result.content),
@@ -184,11 +209,12 @@ class Gateway:
         )
         return result
 
+    @traced("llm.count_tokens", SpanKind.CLIENT)
     async def count_input_tokens(self, messages: list[dict], tools: list[dict] | None = None) -> int:
         try:
             async with asyncio.timeout(self._token_count_timeout):
                 response = await self._client.post(
-                    "/utils/token_counter", json=self._chat_payload(messages, tools)
+                    "/utils/token_counter", json=self._chat_payload(messages, tools, with_user=False)
                 )
         except TimeoutError:
             raise GatewayError("llm token counter request timed out") from None
@@ -202,6 +228,7 @@ class Gateway:
             raise GatewayError("llm token counter returned invalid json") from None
         return _parse_token_count_response(data)
 
+    @traced("llm.embed", SpanKind.CLIENT)
     async def embed(self, text: str, *, input_type: EmbeddingInputType) -> Embedding:
         try:
             async with asyncio.timeout(self._embedding_timeout):

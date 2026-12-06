@@ -6,6 +6,8 @@ from zoneinfo import ZoneInfo
 
 from croniter import croniter
 
+from telemetry import tracer
+
 from .publisher import ReminderPublisher
 from .store import Reminder, ReminderStore
 
@@ -50,7 +52,17 @@ class SchedulerWorker:
             now = self._now().astimezone(UTC)
 
             async def on_due(reminder: Reminder, fired_at: datetime = now) -> datetime | None:
-                reply_id = await self._publisher.publish_reminder(reminder, fired_at=fired_at)
+                with tracer.start_as_current_span(
+                    "reminder.fire",
+                    attributes={
+                        "reminder_id": reminder.reminder_id,
+                        "telegram.user_id": reminder.user_id,
+                        "reminder.recurring": reminder.cron_expr is not None,
+                    },
+                ):
+                    reply_id = await self._publisher.publish_reminder(
+                        reminder, fired_at=fired_at
+                    )
                 logger.info(
                     "reminder dispatched reminder_id=%s reply_id=%s user_id=%d recurring=%s",
                     reminder.reminder_id,

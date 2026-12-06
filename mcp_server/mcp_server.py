@@ -11,6 +11,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from providers import ToolProvider
+from telemetry import instrument_tools, setup_telemetry, shutdown_telemetry
 from providers.github import GitHubProvider
 from providers.ical import ICalProvider
 from providers.scheduler import (
@@ -53,6 +54,7 @@ def build_server(providers: Iterable[ToolProvider]) -> FastMCP:
     )
     for provider in providers:
         provider.register_tools(server)
+    instrument_tools(server)
     return server
 
 
@@ -106,10 +108,11 @@ async def run() -> None:
             await publisher.close()
         if store is not None:
             await store.close()
+        shutdown_telemetry()
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    setup_telemetry("mcp-server", os.getenv("LOG_LEVEL", "INFO").upper())
     for logger_name in ("httpx", "httpcore"):
         logging.getLogger(logger_name).setLevel(logging.WARNING)
     asyncio.run(run())

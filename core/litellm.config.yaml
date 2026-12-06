@@ -26,6 +26,9 @@ model_list:
 
 litellm_settings:
   drop_params: true
+  max_budget: 10
+  budget_duration: 30d
+  max_end_user_budget_id: default-customer-budget
 
 router_settings:
   num_retries: 0

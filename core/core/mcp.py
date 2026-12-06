@@ -1,40 +1,31 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from opentelemetry.trace import SpanKind
 from mcp.types import ListToolsResult, PaginatedRequestParams, TextContent
 
+from .context import current_user_id as _current_user_id
+from .context import user_context as mcp_user_context
 from .http_logging import outbound_http_hooks
 from .llm import (
     CHAT_FUNCTION_NAME,
     MAX_CHAT_FUNCTION_NAME_LENGTH,
     NON_CHAT_FUNCTION_NAME_CHARS,
 )
+from .telemetry import current_traceparent, tracer
 from .tools import Tool, ToolError, ToolHandler, ToolRegistry
 
 log = logging.getLogger("mcp")
 MAX_ALIAS_SUFFIX_ATTEMPTS = 64
 MCP_REQUEST_TIMEOUT = 15.0
-
-_current_user_id: ContextVar[int | None] = ContextVar("mcp_current_user_id", default=None)
-
-
-@contextmanager
-def mcp_user_context(user_id: int) -> Iterator[None]:
-    token = _current_user_id.set(user_id)
-    try:
-        yield
-    finally:
-        _current_user_id.reset(token)
-
 
 @dataclass(frozen=True, slots=True)
 class McpTool:
@@ -106,11 +97,22 @@ class McpHttpClient:
         return tools
 
     async def call_tool(self, name: str, arguments: dict) -> str:
+        with tracer.start_as_current_span(
+            "mcp.call", kind=SpanKind.CLIENT, attributes={"mcp.tool": name}
+        ):
+            return await self._call_tool(name, arguments)
+
+    async def _call_tool(self, name: str, arguments: dict) -> str:
         meta: dict | None = None
         if self._forward_user_id:
+            meta = {}
             user_id = _current_user_id.get()
             if user_id is not None:
-                meta = {"user_id": user_id}
+                meta["user_id"] = user_id
+            traceparent = current_traceparent()
+            if traceparent is not None:
+                meta["traceparent"] = traceparent
+            meta = meta or None
 
         async with self._session() as session:
             # The SDK caches output schemas per session. Load the schema before executing the tool.
